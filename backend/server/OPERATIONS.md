@@ -16,7 +16,7 @@ named after it (`<net>` is `preview`, `preprod` or `mainnet`).
    repository, with Deployment Protection off. Set these Production variables:
    `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `CRON_SECRET` (a long random
    string), `KOIOS_TOKEN`, and optionally `KOIOS_PASSTHROUGH_TOKEN`,
-   `KOIOS_DAILY_LIMIT` and `SINCE`. Leave `NETWORK` and `GIT_COMMIT` out: the
+   `KOIOS_DAILY_LIMIT`, `SINCE` and `TYPESAFE_API_KEY` (Automated moderation). Leave `NETWORK` and `GIT_COMMIT` out: the
    build bakes both in. Create the app's project `tessera-<net>` the same way,
    with the variables listed in `frontend/app/README.md`.
    Create one Vercel token per project, scoped to that project.
@@ -58,11 +58,12 @@ vercel deploy --prebuilt --prod
 ```
 
 After the first deploy, the project's Cron Jobs settings must list
-`/cron/refresh` every three minutes, and the refresh route must refuse a caller
-without the secret:
+`/cron/refresh` every three minutes and `/cron/moderate` every five, and both
+routes must refuse a caller without the secret:
 
 ```sh
-curl -s -o /dev/null -w "%{http_code}\n" "$BACKEND_URL/cron/refresh"   # 401
+curl -s -o /dev/null -w "%{http_code}\n" "$BACKEND_URL/cron/refresh"    # 401
+curl -s -o /dev/null -w "%{http_code}\n" "$BACKEND_URL/cron/moderate"   # 401
 ```
 
 ## Verify the deployment
@@ -287,3 +288,55 @@ Once, by a repository admin:
      for it (`turso db tokens create <db>`) can be revoked alone.
 3. Starting a run needs write access; give it to legal only if they should
    start runs.
+
+## Automated moderation
+
+Off until a network's backend project has `TYPESAFE_API_KEY`. Without it the
+`/cron/moderate` function returns at once and sends nothing anywhere. With it,
+every five minutes, the function sends the surveys and responses not yet
+classified to TypeSafe's Jev, up to a hundred per run, and hides each one whose
+top score reaches the threshold pinned in `cardano-tessera-moderation`, or
+`JEV_HIDE_THRESHOLD` when set (a trial's override; the status prints the one in
+force). The hide takes effect at the next refresh, like a manual one.
+
+To turn it on, set `TYPESAFE_API_KEY` as a Production variable of
+`tessera-backend-<net>` and redeploy (Redeploy a running deployment): Vercel
+gives a variable only to deployments made after it was set. The Cron Jobs
+settings must list `/cron/moderate` beside `/cron/refresh`, and the route must
+refuse a caller without the secret:
+
+```sh
+curl -s -o /dev/null -w "%{http_code}\n" "$BACKEND_URL/cron/moderate"   # 401
+```
+
+The first runs work through the backlog: the whole archive, a hundred items
+per run. Check its progress, with the network's Turso credentials in the
+environment as for `hide list`:
+
+```sh
+pnpm --filter cardano-tessera-backend moderation status
+```
+
+It prints counts only, as the last run recorded them: how it ended, the items
+still unclassified, the failed ones waiting on a retry, and the
+last 24 hours' runs, hides and cost. The app's unlinked `/moderation` page
+shows the same without the cost, and needs no credentials: off, no run yet,
+failing (the last run ended on a classifier error), no run for 15 minutes, or
+running. The backlog should fall to zero within a few runs and stay near it.
+Items not yet classified stay shown. A count that never falls, or a last run
+hours old, is a run failing: the function's logs name each failure, with the
+item's key. The classifier uses on-chain text while a survey's presentation document
+is unavailable. Fetch and classifier failures retry independently with a delay
+capped at about a day. When the document returns, changed text gets a new
+verdict that can hide or restore the item at the next refresh.
+
+An automated hide is in `hide list` as `classifier`, its case id the verdict's
+id. A report that it hid something legitimate goes through the **Hide content**
+workflow like any other, with `unhide` and the legal case id. That decision
+stands: the classifier never adds a decision to a key an operator decided on.
+
+To turn it off, remove the variable and redeploy. Its hides stay until
+unhidden one by one.
+
+The key is one of the testnet's credentials a `/deploy` of a PR exposes:
+rotate it with the others if a PR may have leaked them.

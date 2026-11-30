@@ -11,7 +11,7 @@ while `< 1.0.0`, breaking changes bump the **minor** version.
 
 ## [Unreleased]
 
-Speaks contract `2.4`.
+Speaks contract `2.5`, which adds the deployment’s public moderation status route.
 
 ### Added
 

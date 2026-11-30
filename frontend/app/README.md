@@ -16,6 +16,7 @@ are signed and submitted by the user's CIP-30 wallet.
 | `/create`              | **Create** — author a survey (roles, questions, end epoch, public/sealed) and submit it.                                                             |
 | `/settings`            | **Settings** — network info, backend URL override, Koios token (direct mode), IPFS pinning provider tokens, language (en/fr).                        |
 | `/terms`               | **Terms and privacy** — terms of use and privacy policy, linked from the footer on every screen. English only: the version legal review covers.      |
+| `/moderation`          | **Moderation** — the backend's automated moderation in counts: last run, backlog, last 24 hours. Linked from nowhere, for maintainers; English only. |
 
 ## Data modes
 

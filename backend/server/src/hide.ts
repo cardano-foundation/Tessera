@@ -60,7 +60,7 @@ async function run(store: BackendStore, args: string[]): Promise<string> {
       .map(
         (d) =>
           `${String(d.seq).padStart(4)}  ${new Date(d.at * 1000).toISOString()}  ` +
-          `${d.action.padEnd(6)}  ${NOUN[d.kind]}  case ${d.caseId}`,
+          `${d.action.padEnd(6)}  ${d.decidedBy.padEnd(10)}  ${NOUN[d.kind]}  case ${d.caseId}`,
       )
       .join("\n");
   }
@@ -96,6 +96,7 @@ async function run(store: BackendStore, args: string[]): Promise<string> {
     action: command,
     caseId,
     at: Math.floor(Date.now() / 1000),
+    decidedBy: "operator",
   });
   return (
     `Recorded: ${command} a ${NOUN[target.kind]} (case ${caseId}). ` +

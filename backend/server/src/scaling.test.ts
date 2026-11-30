@@ -335,7 +335,14 @@ async function seed(store: BackendStore, profile: Profile): Promise<Corpus> {
   });
   // Decisions of every kind, published by the first run.
   const decide = (kind: HideKind, key: string) =>
-    store.appendHideDecision({ kind, key, action: "hide", caseId: "c", at: 1 });
+    store.appendHideDecision({
+      kind,
+      key,
+      action: "hide",
+      caseId: "c",
+      at: 1,
+      decidedBy: "operator",
+    });
   for (const s of surveys.slice(0, 3)) await decide("survey", refKey(s.ref));
   for (const r of responses.slice(-3))
     await decide("response", `${r.txHash}:${r.responseIndex}`);
@@ -513,6 +520,7 @@ async function measure(
       action: "hide",
       caseId: "c",
       at: 2,
+      decidedBy: "operator",
     });
     await store.appendHideDecision({
       kind: "govAction",
@@ -520,6 +528,7 @@ async function measure(
       action: "unhide",
       caseId: "c",
       at: 2,
+      decidedBy: "operator",
     });
     await steadyRun(store, corpus, corpus.segment);
     const hide = costOf(meter);

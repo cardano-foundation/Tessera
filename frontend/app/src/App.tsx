@@ -26,6 +26,8 @@ const Design = lazy(() => import("~/ui/design"));
 
 const Terms = lazy(() => import("~/ui/terms"));
 
+const Moderation = lazy(() => import("~/ui/moderation"));
+
 const Layout: ParentComponent = (props) => (
   <AppProvider>
     <div class={css.shell}>
@@ -59,6 +61,7 @@ export default function App() {
       <Route path="/settings" component={Settings} />
       <Route path="/terms" component={Terms} />
       <Route path="/design" component={Design} />
+      <Route path="/moderation" component={Moderation} />
       {import.meta.env.DEV && DevWidgetHost && (
         <Route path="/dev/widget/:key" component={DevWidgetHost} />
       )}

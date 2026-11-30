@@ -1247,30 +1247,30 @@ describe("store-node refresh lease", () => {
   it("admits one holder at a time and frees the lease on release", async () => {
     store = openBackendStore(":memory:");
 
-    const first = await store.acquireRefreshLease(1000, TTL);
+    const first = await store.acquireLease("refresh", 1000, TTL);
     expect(first).not.toBeNull();
     // A second run starting mid-flight gets nothing — this is the overlap the
     // cron scheduler does not prevent on its own.
-    expect(await store.acquireRefreshLease(1180, TTL)).toBeNull();
+    expect(await store.acquireLease("refresh", 1180, TTL)).toBeNull();
 
-    await store.releaseRefreshLease(first!);
-    expect(await store.acquireRefreshLease(1360, TTL)).not.toBeNull();
+    await store.releaseLease("refresh", first!);
+    expect(await store.acquireLease("refresh", 1360, TTL)).not.toBeNull();
   });
 
   it("lets the next run take over once an unreleased lease expires", async () => {
     store = openBackendStore(":memory:");
     // A run killed mid-flight (a function timeout) never releases; only expiry
     // unblocks its successors.
-    const killed = await store.acquireRefreshLease(1000, TTL);
-    expect(await store.acquireRefreshLease(1000 + TTL - 1, TTL)).toBeNull();
+    const killed = await store.acquireLease("refresh", 1000, TTL);
+    expect(await store.acquireLease("refresh", 1000 + TTL - 1, TTL)).toBeNull();
 
-    const heir = await store.acquireRefreshLease(1000 + TTL, TTL);
+    const heir = await store.acquireLease("refresh", 1000 + TTL, TTL);
     expect(heir).not.toBeNull();
     expect(heir).not.toBe(killed);
 
     // The superseded run must not be able to free its successor's lease.
-    await store.releaseRefreshLease(killed!);
-    expect(await store.acquireRefreshLease(1000 + TTL + 1, TTL)).toBeNull();
+    await store.releaseLease("refresh", killed!);
+    expect(await store.acquireLease("refresh", 1000 + TTL + 1, TTL)).toBeNull();
   });
 });
 

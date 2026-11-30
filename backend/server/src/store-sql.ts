@@ -37,6 +37,14 @@ import type {
   HideKind,
   HideLogRow,
   Hidden,
+  LeaseName,
+  ModerationMiss,
+  ModerationRunInput,
+  ModerationRunRow,
+  ModerationTotals,
+  ModerationVerdictRow,
+  ResponseToClassify,
+  SurveyToClassify,
   CancellationRow,
   StoredValidation,
   DbGovEpochRow,
@@ -208,7 +216,7 @@ const SNAPSHOT_META_SELECT = `
   FROM snapshot_meta WHERE id = 1`;
 
 const HIDE_LOG_SELECT = `
-  SELECT seq, kind, key, action, case_id AS caseId, at
+  SELECT seq, kind, key, action, case_id AS caseId, at, decided_by AS decidedBy
   FROM hide_log ORDER BY seq`;
 
 /** The keys whose latest decision is `hide`, read along `hide_log_key`. */
@@ -221,6 +229,88 @@ const HIDDEN_KEYS_SELECT = `
 
 /** `MAX` of the rowid alias is one seek to the table's last entry. */
 const HIDE_LOG_SEQ_SELECT = `SELECT COALESCE(MAX(seq), 0) AS seq FROM hide_log`;
+
+/** The response key, as `hide_log` and `moderation_verdict` hold it. */
+const RESPONSE_KEY = "r.tx_hash || ':' || r.response_index";
+
+/** A fallback verdict covers the item until its verified document is available. */
+const verdictMatches = (kind: "survey" | "response") =>
+  `v.kind = '${kind}' AND v.key = ${kind === "survey" ? "s.survey_key" : RESPONSE_KEY}
+   AND v.provider = ?1 AND v.model = ?2`;
+const unjudged = (kind: "survey" | "response") =>
+  `NOT EXISTS (SELECT 1 FROM moderation_verdict v WHERE ${verdictMatches(kind)}
+    AND (v.provisional = 0 OR c.survey_key IS NULL))`;
+const fallbackId = (kind: "survey" | "response") =>
+  `(SELECT v.id FROM moderation_verdict v WHERE ${verdictMatches(kind)} AND v.provisional = 1)`;
+const CONTENT_JOIN =
+  "LEFT JOIN survey_content c ON c.survey_key = s.survey_key";
+
+/** Response `r`'s reveal, as `sr`; none for a public one or before reveal. */
+const REVEAL_JOIN = `LEFT JOIN sealed_reveal sr
+  ON sr.tx_hash = r.tx_hash AND sr.response_index = r.response_index`;
+
+/** Response `r` has text to judge: it is public, or sealed and revealed. */
+const RESPONSE_READABLE = `(
+  json_extract(r.record, '$.response.answers.type') = 'public'
+  OR sr.tx_hash IS NOT NULL)`;
+
+/** Binds: (provider, model, nowSec, limit). */
+const SURVEYS_TO_CLASSIFY = `
+  SELECT s.survey_key AS key, s.record, c.document, ${fallbackId("survey")} AS fallbackId,
+         COALESCE(m.misses, 0) AS misses
+  FROM survey_index s
+  ${CONTENT_JOIN}
+  LEFT JOIN moderation_miss m ON m.kind = 'survey' AND m.key = s.survey_key
+  WHERE ${unjudged("survey")}
+    AND (m.key IS NULL OR m.retry_at <= ?3)
+  ORDER BY s.slot, s.survey_key
+  LIMIT ?4`;
+
+/** Binds: (provider, model, nowSec, limit). */
+const RESPONSES_TO_CLASSIFY = `
+  SELECT ${RESPONSE_KEY} AS key, r.record,
+         sr.response AS revealed, s.record AS survey, c.document, ${fallbackId("response")} AS fallbackId,
+         COALESCE(m.misses, 0) AS misses
+  FROM response r
+  JOIN survey_index s ON s.survey_key = r.survey_key
+  LEFT JOIN survey_content c ON c.survey_key = r.survey_key
+  ${REVEAL_JOIN}
+  LEFT JOIN moderation_miss m
+    ON m.kind = 'response' AND m.key = ${RESPONSE_KEY}
+  WHERE ${unjudged("response")} AND ${RESPONSE_READABLE}
+    AND (m.key IS NULL OR m.retry_at <= ?3)
+  ORDER BY r.slot, r.tx_hash, r.response_index
+  LIMIT ?4`;
+
+/** Binds: (provider, model, run fields…), the backlog counted under ?1, ?2. */
+const PUT_MODERATION_RUN = `
+  INSERT OR REPLACE INTO moderation_run
+    (started_at, duration_ms, classified, hidden, failed, cost, stopped,
+     unclassified_surveys, unclassified_responses, retrying)
+  VALUES (?3, ?4, ?5, ?6, ?7, ?8, ?9,
+    (SELECT COUNT(*) FROM survey_index s ${CONTENT_JOIN} WHERE ${unjudged("survey")}),
+    (SELECT COUNT(*) FROM response r JOIN survey_index s ON s.survey_key = r.survey_key
+     ${CONTENT_JOIN} ${REVEAL_JOIN} WHERE ${unjudged("response")} AND ${RESPONSE_READABLE}),
+    (SELECT COUNT(*) FROM moderation_miss))`;
+
+const MODERATION_RUN_COLUMNS = `started_at AS startedAt,
+       duration_ms AS durationMs, classified, hidden, failed, cost, stopped,
+       unclassified_surveys AS unclassifiedSurveys,
+       unclassified_responses AS unclassifiedResponses, retrying`;
+
+/**
+ * An operator decision is final. Record only changes in automatic visibility.
+ * Binds: (kind, key, caseId, at, action).
+ */
+const CLASSIFIER_DECISION = `
+  INSERT INTO hide_log (kind, key, action, case_id, at, decided_by)
+  SELECT ?1, ?2, ?5, ?3, ?4, 'classifier'
+  WHERE NOT EXISTS (
+          SELECT 1 FROM hide_log
+          WHERE kind = ?1 AND key = ?2 AND decided_by = 'operator')
+    AND COALESCE((SELECT action FROM hide_log
+                  WHERE kind = ?1 AND key = ?2
+                  ORDER BY seq DESC LIMIT 1), 'unhide') <> ?5`;
 
 /** Stored link slices inside the caller's end-epoch horizon. Binds: (minEndEpoch). */
 const SURVEY_GOV_LINKS_SELECT = `
@@ -466,6 +556,9 @@ const countsFromDb = (r: Record<string, number>): SurveyListCounts => ({
   mine: r["mine"] ?? 0,
 });
 
+/** Each lease is the one row of its own table. */
+const leaseTable = (name: LeaseName): string => `${name}_lease`;
+
 /**
  * Take the lease for one run: insert it, or steal it iff the incumbent has
  * expired. The `WHERE` makes that an atomic test-and-set — a conflicting row
@@ -474,12 +567,12 @@ const countsFromDb = (r: Record<string, number>): SurveyListCounts => ({
  *
  * Binds: (holder, expiresAt, nowSec).
  */
-const REFRESH_LEASE_ACQUIRE = `
-  INSERT INTO refresh_lease (id, holder, expires_at) VALUES (1, ?, ?)
+const leaseAcquire = (name: LeaseName): string => `
+  INSERT INTO ${leaseTable(name)} (id, holder, expires_at) VALUES (1, ?, ?)
   ON CONFLICT(id) DO UPDATE SET
     holder = excluded.holder,
     expires_at = excluded.expires_at
-    WHERE refresh_lease.expires_at <= ?
+    WHERE ${leaseTable(name)}.expires_at <= ?
   RETURNING holder
 `;
 
@@ -487,8 +580,8 @@ const REFRESH_LEASE_ACQUIRE = `
  * Release by token, so a run that overran its TTL and was superseded cannot
  * free the lease its successor now holds. Binds: (holder).
  */
-const REFRESH_LEASE_RELEASE =
-  "DELETE FROM refresh_lease WHERE id = 1 AND holder = ?";
+const leaseRelease = (name: LeaseName): string =>
+  `DELETE FROM ${leaseTable(name)} WHERE id = 1 AND holder = ?`;
 
 export function sqlBackendStore(driver: SqlDriver): BackendStore {
   // An empty batch reaches no database.
@@ -1049,13 +1142,14 @@ export function sqlBackendStore(driver: SqlDriver): BackendStore {
     async appendHideDecision(d: HideDecision): Promise<void> {
       await write(
         query(
-          `INSERT INTO hide_log (kind, key, action, case_id, at)
-           VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO hide_log (kind, key, action, case_id, at, decided_by)
+           VALUES (?, ?, ?, ?, ?, ?)`,
           d.kind,
           d.key,
           d.action,
           d.caseId,
           d.at,
+          d.decidedBy,
         ),
       );
     },
@@ -1085,6 +1179,154 @@ export function sqlBackendStore(driver: SqlDriver): BackendStore {
           change.hiddenSurveys,
           change.shownSurveys,
           change.govActions,
+        ),
+      );
+    },
+
+    async surveysToClassify(c, nowSec, limit): Promise<SurveyToClassify[]> {
+      return db.all<SurveyToClassify>(
+        query(SURVEYS_TO_CLASSIFY, c.provider, c.model, nowSec, limit),
+      );
+    },
+    async responsesToClassify(c, nowSec, limit): Promise<ResponseToClassify[]> {
+      return db.all<ResponseToClassify>(
+        query(RESPONSES_TO_CLASSIFY, c.provider, c.model, nowSec, limit),
+      );
+    },
+    async putModerationRun(c, run: ModerationRunInput): Promise<void> {
+      await db.batchWrite([
+        query(
+          PUT_MODERATION_RUN,
+          c.provider,
+          c.model,
+          run.startedAt,
+          run.durationMs,
+          run.classified,
+          run.hidden,
+          run.failed,
+          run.cost,
+          run.stopped,
+        ),
+        query(
+          "DELETE FROM moderation_run WHERE started_at < ?",
+          run.startedAt - OPERATIONAL_RETENTION_SECONDS,
+        ),
+      ]);
+    },
+    async lastModerationRun(): Promise<ModerationRunRow | null> {
+      return (
+        (await first<ModerationRunRow>(
+          query(
+            `SELECT ${MODERATION_RUN_COLUMNS} FROM moderation_run
+             ORDER BY started_at DESC LIMIT 1`,
+          ),
+        )) ?? null
+      );
+    },
+    async moderationTotalsSince(sinceUnix): Promise<ModerationTotals> {
+      return (await first<ModerationTotals>(
+        query(
+          `SELECT COUNT(*) AS runs,
+                  COALESCE(SUM(classified), 0) AS classified,
+                  COALESCE(SUM(hidden), 0) AS hidden,
+                  COALESCE(SUM(failed), 0) AS failed,
+                  COALESCE(SUM(stopped = 'classifier failed'), 0)
+                    AS classifierFailures,
+                  COALESCE(SUM(cost), 0) AS cost
+           FROM moderation_run WHERE started_at >= ?`,
+          sinceUnix,
+        ),
+      ))!;
+    },
+    async documentsToFetch(nowSec, limit) {
+      return db.all<Pick<SurveyToClassify, "key" | "record" | "misses">>(
+        query(
+          `SELECT s.survey_key AS key, s.record, COALESCE(m.misses, 0) AS misses
+         FROM survey_index s ${CONTENT_JOIN}
+         LEFT JOIN moderation_miss m ON m.kind = 'document' AND m.key = s.survey_key
+         WHERE c.survey_key IS NULL AND json_extract(s.record, '$.definition.contentAnchor') IS NOT NULL
+           AND (m.key IS NULL OR m.retry_at <= ?)
+         ORDER BY s.slot, s.survey_key LIMIT ?`,
+          nowSec,
+          limit,
+        ),
+      );
+    },
+    async confirmFallback(id) {
+      await write(
+        query("UPDATE moderation_verdict SET provisional = 0 WHERE id = ?", id),
+      );
+    },
+    async putSurveyContent(surveyKey, document): Promise<void> {
+      await db.batchWrite([
+        query(
+          "INSERT OR IGNORE INTO survey_content (survey_key, document) VALUES (?, ?)",
+          surveyKey,
+          document,
+        ),
+        query(
+          "DELETE FROM moderation_miss WHERE kind = 'document' AND key = ?",
+          surveyKey,
+        ),
+      ]);
+    },
+    async putVerdict(
+      v: ModerationVerdictRow,
+      hide,
+      context = "complete",
+    ): Promise<boolean> {
+      const changed = await db.batchWrite([
+        query(
+          `INSERT INTO moderation_verdict
+             (id, kind, key, provider, model, scores, top, threshold, cost, at, provisional)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          v.id,
+          v.kind,
+          v.key,
+          v.provider,
+          v.model,
+          v.scores,
+          v.top,
+          v.threshold,
+          v.cost,
+          v.at,
+          Number(context === "fallback"),
+        ),
+        query(
+          "DELETE FROM moderation_miss WHERE kind = ? AND key = ?",
+          v.kind,
+          v.key,
+        ),
+        ...(hide || context === "recovered"
+          ? [
+              query(
+                CLASSIFIER_DECISION,
+                v.kind,
+                v.key,
+                v.id,
+                v.at,
+                hide ? "hide" : "unhide",
+              ),
+            ]
+          : []),
+      ]);
+      return hide && changed[2] === 1;
+    },
+    async putModerationMiss(m: ModerationMiss): Promise<void> {
+      await write(
+        query(
+          `INSERT INTO moderation_miss
+             (kind, key, misses, checked_at, retry_at, error)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (kind, key) DO UPDATE SET
+             misses = excluded.misses, checked_at = excluded.checked_at,
+             retry_at = excluded.retry_at, error = excluded.error`,
+          m.kind,
+          m.key,
+          m.misses,
+          m.checkedAt,
+          m.retryAt,
+          m.error,
         ),
       );
     },
@@ -1530,20 +1772,15 @@ export function sqlBackendStore(driver: SqlDriver): BackendStore {
     },
     roundTrips: () => roundTrips,
 
-    async acquireRefreshLease(
-      nowSec: number,
-      ttlSeconds: number,
-    ): Promise<string | null> {
+    async acquireLease(name, nowSec, ttlSeconds): Promise<string | null> {
       const holder = crypto.randomUUID();
-      // An atomic test-and-set: the loser's statement matches no row, so
-      // `RETURNING` yields none.
       const rows = await db.all<{ holder: string }>(
-        query(REFRESH_LEASE_ACQUIRE, holder, nowSec + ttlSeconds, nowSec),
+        query(leaseAcquire(name), holder, nowSec + ttlSeconds, nowSec),
       );
       return rows.length > 0 ? holder : null;
     },
-    async releaseRefreshLease(token: string): Promise<void> {
-      await write(query(REFRESH_LEASE_RELEASE, token));
+    async releaseLease(name, token): Promise<void> {
+      await write(query(leaseRelease(name), token));
     },
 
     close() {

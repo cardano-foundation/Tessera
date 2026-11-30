@@ -33,7 +33,7 @@ import { reusableScripts } from "./scriptLookups";
 import {
   finalStateEntries,
   OPERATIONAL_RETENTION_SECONDS,
-  REFRESH_LEASE_SECONDS,
+  LEASE_SECONDS,
   snapshotTip,
   sumUpstream,
   type BackendStore,
@@ -303,10 +303,7 @@ export async function refreshSnapshot(
   const startedCpu = process.cpuUsage();
   const startedTrips = store.roundTrips();
 
-  const lease = await store.acquireRefreshLease(
-    startedAt,
-    REFRESH_LEASE_SECONDS,
-  );
+  const lease = await store.acquireLease("refresh", startedAt, LEASE_SECONDS);
   if (!lease) {
     console.log("refresh skipped: another run holds the lease");
     return;
@@ -687,7 +684,7 @@ export async function refreshSnapshot(
     // Never let the release mask this run's outcome — a lease that goes
     // unreleased just expires, which is the same path a killed run takes.
     await store
-      .releaseRefreshLease(lease)
+      .releaseLease("refresh", lease)
       .catch((e) => console.warn(`refresh lease release failed: ${String(e)}`));
   }
 }

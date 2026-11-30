@@ -17,10 +17,11 @@ Endpoints section changes in the same commit.
 
 ## [Unreleased]
 
-`2.4`: a minor, since a `2.3` consumer already treats the new `451` as an
-error.
+Contract `2.5` adds the moderation status route to `2.4`.
 
 ### Added
+
+- `GET /api/moderation` reports aggregate moderation status and backlog.
 
 - Hidden content, after a report is judged unlawful. A hidden survey is absent
   from `GET /api/surveys`, its counts and `GET /api/responded`, in `removed` on

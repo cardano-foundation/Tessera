@@ -638,31 +638,35 @@ export interface HealthStore {
 }
 
 /**
- * How long a refresh holds the lease. Correctness needs only that this exceeds
- * a real run's duration (seconds); the remaining margin is what it costs to
- * recover from a run killed mid-flight, which never releases — refreshes then
+ * How long a run holds its lease. Correctness needs only that this exceeds a
+ * real run's duration (seconds); the remaining margin is what it costs to
+ * recover from a run killed mid-flight, which never releases — runs then
  * pause until it expires.
  */
-export const REFRESH_LEASE_SECONDS = 600;
+export const LEASE_SECONDS = 600;
 
 /**
- * Single-writer guard over the refresh. Neither runtime serializes its own
- * scheduler, and concurrent runs are worse than wasteful: the slower one
- * finishes last and writes its older scan over the newer snapshot, stamped with
- * the newer `fetchedAt`.
+ * The scheduled jobs, each run by at most one process at a time. Neither
+ * runtime serializes its own scheduler. Concurrent refreshes are worse than
+ * wasteful: the slower one finishes last and writes its older scan over the
+ * newer snapshot, stamped with the newer `fetchedAt`. Concurrent moderation
+ * runs would classify, and pay for, the same items twice.
  */
-export interface RefreshLeaseStore {
+export type LeaseName = "refresh" | "moderation";
+
+export interface LeaseStore {
   /**
    * Hold the lease until `nowSec + ttlSeconds`, returning an opaque token, or
    * null if another run holds an unexpired one. Exactly one of two racing
    * callers gets a token.
    */
-  acquireRefreshLease(
+  acquireLease(
+    name: LeaseName,
     nowSec: number,
     ttlSeconds: number,
   ): Promise<string | null>;
   /** Give up a lease. A token that no longer holds it is a no-op. */
-  releaseRefreshLease(token: string): Promise<void>;
+  releaseLease(name: LeaseName, token: string): Promise<void>;
 }
 
 /**
@@ -898,7 +902,7 @@ export const NOTHING_HIDDEN: Hidden = {
 export const snapshotHidden = (meta: SnapshotMeta): Hidden =>
   JSON.parse(meta.hidden) as Hidden;
 
-/** One decision, as the `hide` script appends it. */
+/** One decision, as the `hide` script or the classifier appends it. */
 export interface HideDecision {
   readonly kind: HideKind;
   readonly key: string;
@@ -906,6 +910,8 @@ export interface HideDecision {
   readonly caseId: string;
   /** Unix seconds. */
   readonly at: number;
+  /** An operator's decision on a key stands: the classifier never adds to it. */
+  readonly decidedBy: "operator" | "classifier";
 }
 
 /** A decision as logged, with its position. */
@@ -934,6 +940,160 @@ export interface HideStore {
       readonly govActions: readonly string[];
     },
   ): Promise<void>;
+}
+
+/** What the classifier judges: every survey and response, not action titles. */
+export type ModerationKind = Exclude<HideKind, "govAction">;
+
+/** A classifier as its verdicts name it; another pair classifies everything again. */
+export interface Classifier {
+  /** With the policy version. */
+  readonly provider: string;
+  readonly model: string;
+}
+
+export type VerdictContext = "complete" | "fallback" | "recovered";
+
+/** One verdict, written as it arrives. */
+export interface ModerationVerdictRow extends Classifier {
+  /** Generated: an automated hide's case id. */
+  readonly id: string;
+  readonly kind: ModerationKind;
+  readonly key: string;
+  /** JSON category → score; null when the item has no free text, so nothing was sent. */
+  readonly scores: string | null;
+  readonly top: number;
+  /** In force when it was scored. */
+  readonly threshold: number;
+  /** US dollars, when the provider bills. */
+  readonly cost: number | null;
+  /** Unix seconds. */
+  readonly at: number;
+}
+
+/** A failed attempt, banked on the backoff of `backoff.ts`. */
+export interface ModerationMiss extends Misses {
+  readonly kind: ModerationKind | "document";
+  readonly key: string;
+  /** When it is tried again. */
+  readonly retryAt: number;
+  readonly error: string;
+}
+
+/** A survey awaiting a verdict. */
+export interface SurveyToClassify {
+  readonly fallbackId: string | null;
+  readonly key: string;
+  /** Wire JSON of the `SurveyRecord`. */
+  readonly record: string;
+  /** The banked content-anchor document's JSON, or null before one is. */
+  readonly document: string | null;
+  /** Failed attempts so far. */
+  readonly misses: number;
+}
+
+/** A public response or a sealed response whose reveal is available. */
+export interface ResponseToClassify {
+  readonly fallbackId: string | null;
+  readonly key: string;
+  /** Wire JSON of the `ResponseRecord`. */
+  readonly record: string;
+  /**
+   * For a sealed response, the decrypted response's wire JSON, or null when
+   * it did not decrypt; null for a public one.
+   */
+  readonly revealed: string | null;
+  readonly survey: string;
+  readonly document: string | null;
+  readonly misses: number;
+}
+
+/** Automated moderation's state, written only by its own pass. */
+export interface ModerationStore {
+  /** Unclassified surveys, no miss or one due at `nowSec`, oldest first. */
+  surveysToClassify(
+    classifier: Classifier,
+    nowSec: number,
+    limit: number,
+  ): Promise<SurveyToClassify[]>;
+  /** The same for responses. */
+  responsesToClassify(
+    classifier: Classifier,
+    nowSec: number,
+    limit: number,
+  ): Promise<ResponseToClassify[]>;
+  documentsToFetch(
+    nowSec: number,
+    limit: number,
+  ): Promise<Pick<SurveyToClassify, "key" | "record" | "misses">[]>;
+  /** Identical rendered text under the recovered document needs no second call. */
+  confirmFallback(id: string): Promise<void>;
+  /** Banks a verified document; one already banked is kept. */
+  putSurveyContent(surveyKey: string, document: string): Promise<void>;
+  /** Writes the verdict and any visibility change atomically. Returns true for a new hide. */
+  putVerdict(
+    verdict: ModerationVerdictRow,
+    hide: boolean,
+    context?: VerdictContext,
+  ): Promise<boolean>;
+  putModerationMiss(miss: ModerationMiss): Promise<void>;
+  /**
+   * Records one pass (latest-wins on a same-second collision), with the
+   * backlog under `classifier` counted in the same statement, and prunes rows
+   * older than {@link OPERATIONAL_RETENTION_SECONDS} before it.
+   */
+  putModerationRun(
+    classifier: Classifier,
+    run: ModerationRunInput,
+  ): Promise<void>;
+  /** The most recent pass, or null before the first. */
+  lastModerationRun(): Promise<ModerationRunRow | null>;
+  /** Totals over passes with `startedAt >= sinceUnix`. */
+  moderationTotalsSince(sinceUnix: number): Promise<ModerationTotals>;
+}
+
+/** What one moderation pass did. */
+export interface ModerationPass {
+  readonly classified: number;
+  readonly hidden: number;
+  readonly failed: number;
+  /** US dollars billed for this pass's calls. */
+  readonly cost: number;
+  /**
+   * Why the pass stopped before the end of what it selected, if it did. It
+   * selects a bounded batch, so a pass that ends without one can still leave
+   * a backlog.
+   */
+  readonly stopped: "deadline" | "classifier failed" | null;
+}
+
+/** What a pass reports about itself; the store counts the backlog. */
+export interface ModerationRunInput extends ModerationPass {
+  /** Unix seconds; the primary key. */
+  readonly startedAt: number;
+  readonly durationMs: number;
+}
+
+/** A recorded pass (`moderation_run`). */
+export interface ModerationRunRow extends ModerationRunInput {
+  /** Surveys without a verdict when the pass ended, shown meanwhile. */
+  readonly unclassifiedSurveys: number;
+  /** Public or revealed responses without a verdict, shown meanwhile. */
+  readonly unclassifiedResponses: number;
+  /** Items whose last attempt failed, waiting on the backoff. */
+  readonly retrying: number;
+}
+
+/** See {@link ModerationStore.moderationTotalsSince}. */
+export interface ModerationTotals {
+  readonly runs: number;
+  readonly classified: number;
+  readonly hidden: number;
+  readonly failed: number;
+  /** Passes the classifier's failure ended. */
+  readonly classifierFailures: number;
+  /** US dollars. */
+  readonly cost: number;
 }
 
 /**
@@ -1283,11 +1443,12 @@ export interface SnapshotStore {
   close(): void;
 }
 
-/** What the backend wires together: snapshot + hides + tally + scan + links + health. */
+/** What the backend wires together: snapshot + hides + moderation + tally + scan + links + health. */
 export type BackendStore = SnapshotStore &
   HideStore &
+  ModerationStore &
   TallyStore &
   ScanCacheStore &
   GovLinkStore &
   HealthStore &
-  RefreshLeaseStore;
+  LeaseStore;

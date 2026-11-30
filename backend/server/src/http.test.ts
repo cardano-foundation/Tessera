@@ -1023,7 +1023,15 @@ describe("hidden content", () => {
     kind: HideKind,
     key: string,
     action: "hide" | "unhide" = "hide",
-  ) => store.appendHideDecision({ kind, key, action, caseId: "case-1", at: 1 });
+  ) =>
+    store.appendHideDecision({
+      kind,
+      key,
+      action,
+      caseId: "case-1",
+      at: 1,
+      decidedBy: "operator",
+    });
   /** A refresh that changed nothing but the hide state, at `fetchedAt`. */
   const republish = async (store: TestStore, fetchedAt: number) => {
     const previous = (await store.snapshotMeta())!;

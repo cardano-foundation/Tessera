@@ -60,6 +60,9 @@ importers:
       cardano-tessera-koios:
         specifier: workspace:*
         version: link:../../packages/koios
+      cardano-tessera-moderation:
+        specifier: workspace:*
+        version: link:../../packages/moderation
       cip-179:
         specifier: workspace:*
         version: link:../../packages/cip179

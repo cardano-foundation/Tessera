@@ -5,8 +5,8 @@
  * empty env.
  *
  * The env is a parameter rather than `process.env`, so tests can pass their
- * own record. `port`/`dbPath`/`refreshSeconds` configure the long-lived Node
- * process only.
+ * own record. `port`/`dbPath`/`refreshSeconds`/`moderationSeconds` configure
+ * the long-lived Node process only.
  */
 
 import { SECONDS_PER_EPOCH, parseNetwork } from "cardano-tessera-client";
@@ -56,6 +56,19 @@ export interface ServerConfig {
    * code that produced its responses. `undefined` for local runs.
    */
   readonly commit: string | undefined;
+  /**
+   * TypeSafe's API key. Setting it turns automated moderation on; it is never
+   * logged, stored or served.
+   */
+  readonly typesafeKey: string | undefined;
+  /** Moderation interval for the long-lived process, seconds. */
+  readonly moderationSeconds: number;
+  /**
+   * `JEV_HIDE_THRESHOLD` as given, unchecked: it overrides the evaluated
+   * threshold, and only moderation validates it, so a bad value stops
+   * moderation without taking serving down.
+   */
+  readonly hideThreshold: number | undefined;
 }
 
 export function loadConfig(
@@ -83,5 +96,10 @@ export function loadConfig(
     koiosDailyLimit: declared("KOIOS_DAILY_LIMIT"),
     passthroughKoiosToken: env["KOIOS_PASSTHROUGH_TOKEN"] || undefined,
     commit: env["GIT_COMMIT"] || undefined,
+    typesafeKey: env["TYPESAFE_API_KEY"] || undefined,
+    moderationSeconds: Number(env["MODERATION_SECONDS"] ?? 300),
+    hideThreshold: env["JEV_HIDE_THRESHOLD"]
+      ? Number(env["JEV_HIDE_THRESHOLD"])
+      : undefined,
   };
 }
