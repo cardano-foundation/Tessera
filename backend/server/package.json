@@ -15,6 +15,7 @@
     "start": "tsx --env-file-if-exists=.env src/main.ts",
     "migrate": "tsx --env-file-if-exists=.env src/migrate.ts",
     "hide": "tsx src/hide.ts",
+    "moderation": "tsx src/moderation.ts",
     "build:vercel": "tsx src/vercel-output.ts",
     "type-check": "tsc -p tsconfig.json",
     "test": "vitest run --passWithNoTests"
@@ -27,6 +28,7 @@
     "cardano-tessera-client": "workspace:*",
     "cardano-tessera-core": "workspace:*",
     "cardano-tessera-koios": "workspace:*",
+    "cardano-tessera-moderation": "workspace:*",
     "cip-179": "workspace:*",
     "hono": "^4.13.17"
   },

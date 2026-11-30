@@ -101,6 +101,7 @@ describe("publishHides", () => {
       action: "hide",
       caseId: "c",
       at: 1,
+      decidedBy: "operator",
     });
     const previous = meta(1, { ...NOTHING_HIDDEN, survey: [`${TX}:0`] });
     const trips = store.roundTrips();
@@ -123,6 +124,7 @@ describe("publishHides", () => {
         action,
         caseId: "c",
         at: 1,
+        decidedBy: "operator",
       });
     await decide(`${TX}:0`, "hide");
     await decide(`${TX}:1`, "hide");

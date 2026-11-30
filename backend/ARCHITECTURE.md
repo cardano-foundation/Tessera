@@ -194,12 +194,18 @@ _Tessera-specific but pure_ before _concrete I/O and runtime_:
 - **`cardano-tessera-core`** (`packages/core`) — the Tessera seam and nothing
   else: the `DataSource` read interface (`source.ts`), in-memory keyset paging
   over a full list payload (`page.ts`), the list-aggregation adapter
-  (`surveyList.ts`), the read configuration (`config.ts`). It imports the
+  (`surveyList.ts`), the read configuration (`config.ts`), and the survey
+  presentation document's parse and apply (`presentation.ts`). It imports the
   client and the `cip-179` subpaths and never re-exports them, so no consumer
   can reach either _through_ Tessera.
 - **`cardano-tessera-koios`** (`packages/koios`) — the concrete Koios reader and
   tally inputs. Outside the pure packages, shared by the browser's direct path
   and the serving tier's refresh.
+- **`cardano-tessera-moderation`** (`packages/moderation`) — the free text of a
+  survey or response as a classifier sees it, the classifier interface, and the
+  pinned Jev adapter with its policy and threshold. Shared by the evaluation
+  tooling (`backend/moderation-eval`) and the serving tier, so production classifies the same text the
+  threshold was chosen on. Unpublished.
 - **The app** keeps everything touching CIP-30, wallet, or `~/config` runtime —
   including `domain/results.ts`, which turns the integer aggregates into the
   floats a chart needs. It does not tally: a pre-artifact ("live") result is
@@ -222,7 +228,7 @@ backend's `CHANGELOG.md`), because the API is first the seam between
 Tessera's own frontend and backend, and the client tracks it rather than
 promising anything on top. `cardano-tessera-core` stays unpublished: what is
 left in it is the app's `DataSource` seam, in-memory paging for the
-direct-Koios mode, and the read configuration — Tessera-shaped and of no use
+direct-Koios mode, the read configuration, and presentation documents — Tessera-shaped and of no use
 to a host. `cardano-tessera-koios` stays unpublished because it is the
 backend's Koios seam and the most volatile code in the workspace; publishing
 it would freeze an internal shape for no consumer. `cardano-tessera-verifier`
@@ -909,6 +915,13 @@ outside the hash, so the verdict ignores them.
   seam exists to prevent. Until it exists, the honest MVP for a host is a compact
   summary plus a deep link, not a partial renderer that silently mishandles the
   methods it does not cover.
+- **Moderation selection reads the archive** — each moderation run (§11)
+  finds the unclassified items by an anti-join over `survey_index` and
+  `response`, and counts the backlog the same way when it records itself, so
+  once the backlog has drained it still reads every row's key twice, every
+  five minutes. Index-sized, so not a defect at thousands of rows.
+  Trigger: the database's rows-read usage; a queue the refresh fills as it
+  inserts rows would make the read track the new rows instead.
 - **Container/compose packaging** — the self-hostable process runs (§3); the
   reproducible image and stack around it are not built.
 - **Optional IPFS pin of the artifact bytes** from the frontend, reusing
@@ -962,7 +975,8 @@ the reason costs more than reading it.
 ## 11. Hiding content
 
 Nothing reviews a survey or response before it is shown. When a report is
-judged unlawful, this website stops showing it. The chain and every result are
+judged unlawful, or a classifier scores it past the threshold, this website
+stops showing it. The chain and every result are
 untouched: finalization reads the stored rows, and an artifact carries no free
 text.
 
@@ -972,8 +986,9 @@ text.
 | Response        | `response:<txHash>:<responseIndex>` | without `custom` answers, rationale or sealed ciphertext; named in `redactions`                 |
 | Governance link | `govAction:<gov_action1…>`          | `title: null`                                                                                   |
 
-The `hide` script appends decisions to `hide_log`; a key's state is its latest
-row, and its case id points to the legal team's record. It runs from a
+The `hide` script and the classifier append decisions to `hide_log`; a key's
+state is its latest row, and its case id points to the legal team's record or
+to the classifier's verdict. It runs from a
 reviewed workflow (OPERATIONS.md), so no HTTP route writes. Serving never reads
 the log: each refresh whose log position moved tombstones newly hidden
 surveys, restamps shown ones, and publishes the state in `snapshot_meta`. A
@@ -988,6 +1003,49 @@ thousands would need a keyed table.
 
 Emergency direct-Koios mode shows everything. A mirror receives a hidden survey
 as a removal.
+
+**Automated moderation.** With `TYPESAFE_API_KEY` set, a scheduled job of its
+own (`/cron/moderate` on Vercel, a second loop in the long-lived process)
+sends each stored survey and response to a classifier and hides one whose top
+score reaches one threshold, as a `hide_log` decision whose `decided_by` is
+`classifier`. There is no review queue and no moderation team for borderline
+items: what the classifier misses reaches the operator by an emailed report,
+as before, and so does an item it hid by mistake, which `unhide` shows again.
+A manual decision then stands: the classifier never adds a decision to a key
+an operator decided on. The provider, its policy version,
+the model and the threshold are pinned together in
+`cardano-tessera-moderation`, the default threshold of 0.66 chosen empirically between the
+recommendations for policy violations and unlawful content on the evaluation set. Changing any of them is a re-evaluation and a commit, and a
+new provider name or model classifies everything again. `JEV_HIDE_THRESHOLD`
+overrides the threshold for one deployment, for trials; a verdict records the
+threshold it was judged at, and changing it never re-judges a stored verdict.
+
+Each verdict is a `moderation_verdict` row (scores, the threshold in force,
+time), and an automated hide's case id is that row's generated id, never
+derived from the key, since case ids are printed in public workflow logs. The
+classifier reads the text the website shows. While its verified presentation document is unavailable, a survey and its
+readable responses are classified with their on-chain text. The document is
+retried independently and banked once recovered. Changed classifier input
+gets a new verdict, which can hide or restore the item. Identical input keeps
+its verdict. A sealed response is classified once finalization has revealed
+it on the server; a browser can reveal it
+earlier, and it is shown unclassified until then. A rationale document is only
+linked, so its URI is what gets judged. Governance action titles come from
+proposal anchors, not from Tessera's users, and are not classified.
+
+Serving never calls the classifier, and the refresh never waits for it: a run
+holds its own lease and is bounded in items, document fetches and time, and
+writes each verdict as it arrives. An item awaiting its first verdict stays shown. Document
+and classifier failures retry on a doubling delay capped at about a day. A
+classifier failure ends the run. Visibility changes take effect at the next
+refresh, as operator decisions do. The selection is a per-archive read (§9).
+
+Each run records itself in `moderation_run`: how it ended (finished, at its
+deadline, on a classifier failure), what it classified, hid and failed, its
+cost, and the backlog counted as it wrote the row. Public `/api/moderation`
+serves the latest row and a day's totals, without cost, keys or error text,
+and the app's unlinked `/moderation` page reads it: off, no run yet, failing,
+no run for 15 minutes, or running. Nothing alerts on it; maintainers look.
 
 Not taken: an admin HTTP endpoint (a first write path); a hide list in the
 public repository (it points at what it hides, and needs a deploy); decisions

@@ -72,6 +72,14 @@ and the answers of `/api/responded` and `/api/responses`.
 - `GET /health` — liveness, active network and `apiVersion`. The app checks
   both before trusting a backend: another network is a configuration error,
   another major is a contract it does not speak.
+- `GET /api/moderation` — public aggregate status for this deployment.
+  `enabled` indicates whether a classifier key is configured. `lastRun` gives
+  `ageSeconds`, `durationMs`, `classified`, `hidden`, `failed`, and `stopped`
+  (null, `deadline`, or `classifier failed`). `backlog` gives
+  `unclassifiedSurveys`, `unclassifiedResponses`, and `retrying` at the end
+  of that run. Both objects are null before the first run.
+  `last24h` gives totals for `runs`, `classified`, `hidden`, `failed`, and
+  `classifierFailures`.
 - `GET /api/health` — operational metrics behind the app's health footer: the
   snapshot's age, the last refresh with its wall time, CPU time and database
   round trips, 24 h run and upstream-request totals with the slowest run, the

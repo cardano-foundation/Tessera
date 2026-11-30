@@ -124,6 +124,37 @@ const UPSTREAM_TTL_MS = 20_000;
 const RESPONSES_PER_PAGE = 200;
 
 /**
+ * `/api/moderation`. Kept out of `cardano-tessera-client`: only this
+ * deployment's app reads it, and it types the body itself.
+ */
+export interface ModerationHealth {
+  /** Whether this deployment has the classifier's key. */
+  readonly enabled: boolean;
+  /** The most recent pass, null before the first. */
+  readonly lastRun: {
+    readonly ageSeconds: number;
+    readonly durationMs: number;
+    readonly classified: number;
+    readonly hidden: number;
+    readonly failed: number;
+    readonly stopped: "deadline" | "classifier failed" | null;
+  } | null;
+  /** Counted when the last pass ended; null before the first. */
+  readonly backlog: {
+    readonly unclassifiedSurveys: number;
+    readonly unclassifiedResponses: number;
+    readonly retrying: number;
+  } | null;
+  readonly last24h: {
+    readonly runs: number;
+    readonly classified: number;
+    readonly hidden: number;
+    readonly failed: number;
+    readonly classifierFailures: number;
+  };
+}
+
+/**
  * Memoize an async producer for `ttlMs`. The in-flight promise is shared, so a
  * burst of concurrent requests triggers a single upstream call; a rejection
  * evicts itself immediately so one failure isn't served for the whole window.
@@ -427,6 +458,42 @@ export function createApp(config: ServerConfig, store: BackendStore): Hono {
       quotas: {
         refreshSecondsPerRun: config.refreshMaxSeconds ?? null,
         koiosCallsPerDay: config.koiosDailyLimit ?? null,
+      },
+    };
+    c.header("Cache-Control", "no-store");
+    return c.json(body);
+  });
+
+  // The app's unlinked /moderation page. Public, so counts only: no key, no
+  // error text, nothing that would lead to hidden content. Reads the last
+  // run's row and a day of run rows, never the archive.
+  app.get("/api/moderation", async (c) => {
+    const now = Math.floor(Date.now() / 1000);
+    const [last, day] = await Promise.all([
+      store.lastModerationRun(),
+      store.moderationTotalsSince(now - 86_400),
+    ]);
+    const body: ModerationHealth = {
+      enabled: config.typesafeKey !== undefined,
+      lastRun: last && {
+        ageSeconds: now - last.startedAt,
+        durationMs: last.durationMs,
+        classified: last.classified,
+        hidden: last.hidden,
+        failed: last.failed,
+        stopped: last.stopped,
+      },
+      backlog: last && {
+        unclassifiedSurveys: last.unclassifiedSurveys,
+        unclassifiedResponses: last.unclassifiedResponses,
+        retrying: last.retrying,
+      },
+      last24h: {
+        runs: day.runs,
+        classified: day.classified,
+        hidden: day.hidden,
+        failed: day.failed,
+        classifierFailures: day.classifierFailures,
       },
     };
     c.header("Cache-Control", "no-store");
