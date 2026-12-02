@@ -6,7 +6,8 @@ name: Deploy
 # version, which is how a change to this file is tried before merging. Mainnet
 # deploys from main only: the target job drops it for anything else, and the
 # production environment refuses other branches. Every deploy leaves a
-# `deploy/<network>` status on the commit it deployed, so a PR shows it.
+# `deploy/<network>` status on the commit it deployed, so a PR shows it. A
+# comment from someone allowed to deploy gets an eyes reaction at once.
 #
 # Each network migrates its database and deploys its backend before its app,
 # so an app never reaches users ahead of the backend it reads.
@@ -58,6 +59,7 @@ jobs:
           BODY: ${{ github.event.comment.body }}
           ACTOR: ${{ github.event.comment.user.login }}
           PR: ${{ github.event.issue.number }}
+          COMMENT: ${{ github.event.comment.id }}
         run: |
           # Mainnet still runs on Cloudflare.
           on_vercel=(preview preprod)
@@ -72,6 +74,8 @@ jobs:
                 echo "::error::$ACTOR has $access access to the repository; deploying needs write"
                 exit 1
               fi
+              gh api -X POST "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT/reactions" \
+                --silent -f content=eyes || echo "::warning::could not react to the comment"
               wanted=($(head -n1 <<< "$BODY" | tr -d '\r' | sed -nE 's#^/deploy[[:space:]]+([a-z]+)[[:space:]]*$#\1#p'))
               sha=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid) ;;
             workflow_dispatch)
